@@ -9,9 +9,9 @@ import { charge, ensureBalance, InsufficientCreditsError, refund } from '../../.
 import { priceForVideo, type CreditAction, type ImageQuality, type ImageSize, type VideoQuality } from '../../../lib/credits/pricing';
 import { imageFormat, type ImageFormat } from '../../../lib/media/probe';
 import { orientedSize, pasteBack } from '../../../lib/media/paste-back';
-import { createSeedanceTask, type SeedanceAspect, type SeedanceMode } from '../../../lib/ai/piapi';
+import { createSeedanceTask, isOutOfCredit, markOutOfCredit, piapiHasCredit, type SeedanceAspect, type SeedanceMode } from '../../../lib/ai/piapi';
 import { createCueRender, priceCinemaRender, CUE_CONCURRENCY } from '../../../lib/ai/cue';
-import { backendFor, type VideoModelId } from '../../../lib/ai/models';
+import { backendFor, validateAgainstModel, type VideoModelId } from '../../../lib/ai/models';
 import { getOpenAI, MODELS } from '../../../lib/ai/client';
 import { makeMediaKey, publicUrlFor, uploadBuffer } from '../../../lib/storage/r2';
 
@@ -207,7 +207,7 @@ export function publicVideoError(raw: string | null | undefined): string | null 
  */
 export class SubmitFailure extends Error {
   constructor(
-    readonly code: 'provider_rejected' | 'request_in_progress' | 'at_capacity' | 'prompt_rejected',
+    readonly code: 'provider_rejected' | 'request_in_progress' | 'at_capacity' | 'prompt_rejected' | 'model_unavailable',
     /** Whether the charge was successfully reversed before we gave up. */
     readonly refunded: boolean,
     readonly detail: string,
@@ -654,8 +654,33 @@ export async function submitVideo(args: SubmitVideoArgs): Promise<SubmitVideoRes
     // job and its public error code — informative, and it preserves "same key,
     // never a second charge". A caller who wants another attempt uses a new key;
     // docs/api.md §7 says so.
+    // Motion's backend ran out of credit between the pre-flight and the submit.
+    // Remember it so the next request goes straight to Cinema (motionRoute).
+    if (isOutOfCredit(msg)) {
+      markOutOfCredit();
+      throw new SubmitFailure('model_unavailable', refunded, msg);
+    }
     throw new SubmitFailure('provider_rejected', refunded, msg);
   }
+}
+
+/**
+ * Where a Motion request renders.
+ *
+ * Motion runs on a paid account that can run dry. When it has, the request
+ * renders on Cinema, our own engine, as long as it fits Cinema's envelope
+ * (480p/720p, no reference stills). 'unavailable' means it does not fit, and
+ * the caller must be told so rather than sent to a backend that will refuse.
+ */
+export async function motionRoute(req: {
+  durationSec: number;
+  quality: VideoQuality;
+  aspect: string;
+  genMode: string;
+  fast: boolean;
+}): Promise<'motion' | 'cinema' | 'unavailable'> {
+  if (await piapiHasCredit()) return 'motion';
+  return validateAgainstModel('sociafy-cinema-1', req) ? 'unavailable' : 'cinema';
 }
 
 // =====================================================

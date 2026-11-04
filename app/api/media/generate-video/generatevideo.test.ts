@@ -20,6 +20,8 @@ const state = vi.hoisted(() => ({
   uploads: 0,
   /** Cinema submits, which go through the shared v1 path. */
   cinema: [] as Record<string, unknown>[],
+  /** What PiAPI's account check answers. False = Motion's backend is out of credit. */
+  piapiCredit: true,
 }));
 
 vi.mock('../../v1/shared', async (orig) => ({
@@ -106,6 +108,9 @@ vi.mock('../../../../lib/credits/pricing', () => ({
   priceForVideo: () => ({ action: 'video_8s_720p_quality', credits: 180 }),
 }));
 vi.mock('../../../../lib/ai/piapi', () => ({
+  piapiHasCredit: () => Promise.resolve(state.piapiCredit),
+  isOutOfCredit: () => false,
+  markOutOfCredit: () => {},
   createSeedanceTask: (a: Record<string, unknown>) => {
     state.calls.push('submit');
     state.submits.push(a);
@@ -153,6 +158,7 @@ beforeEach(() => {
   state.calls = []; state.rows = []; state.updates = []; state.refunds = [];
   state.submitError = null; state.r2Stub = false; state.refDurationS = 12;
   state.submits = []; state.fetched = []; state.uploads = 0; state.cinema = [];
+  state.piapiCredit = true;
 });
 
 describe('POST /api/media/generate-video — model default', () => {
@@ -164,6 +170,22 @@ describe('POST /api/media/generate-video — model default', () => {
     expect(res.status).toBe(202);
     expect(state.cinema).toHaveLength(0);
     expect(state.calls).toEqual(['insert', 'charge', 'submit']);
+  });
+
+  it('renders a Motion request on Cinema while Motion is out of credit', async () => {
+    state.piapiCredit = false;
+    const res = await raw({ prompt: 'a coffee pour', model: 'sociafy-motion-1', quality: '720p' });
+    expect(res.status).toBe(202);
+    expect(state.cinema).toHaveLength(1);
+    expect(state.cinema[0]).toMatchObject({ model: 'sociafy-cinema-1' });
+    expect(state.submits).toHaveLength(0);
+  });
+
+  it('leaves a 1080p request on Motion even when it is out of credit, since Cinema cannot render it', async () => {
+    state.piapiCredit = false;
+    await raw({ prompt: 'a coffee pour', quality: '1080p' });
+    expect(state.cinema).toHaveLength(0);
+    expect(state.submits).toHaveLength(1);
   });
 
   it('renders on Cinema when named, with an Audio line', async () => {

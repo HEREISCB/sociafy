@@ -36,6 +36,9 @@ const state = vi.hoisted(() => ({
   /** Simulates a database fault after the charge landed — not a provider
    *  rejection, and it must not be reported as one. */
   failUpdates: false,
+  /** What PiAPI's account check answers. False = Motion's backend is out of credit. */
+  piapiCredit: true,
+  cueRenders: [] as Record<string, unknown>[],
 }));
 
 vi.mock('../../../lib/api-key', () => ({
@@ -47,6 +50,7 @@ vi.mock('../../../lib/db/schema', () => ({
   videoJobs: {
     __t: 'jobs',
     id: col('id'), userId: col('userId'), providerTaskId: col('providerTaskId'), status: col('status'),
+    provider: col('provider'), createdAt: col('createdAt'),
   },
   creditLedger: {
     __t: 'ledger',
@@ -63,6 +67,7 @@ vi.mock('drizzle-orm', () => ({
   and: (...ps: unknown[]) => (r: Record<string, unknown>) =>
     ps.every((p) => (typeof p === 'function' ? (p as (x: unknown) => boolean)(r) : true)),
   gte: () => () => true,
+  gt: () => () => true,
   // Approximates only the two jsonb fragments shared.ts uses. Enough for the
   // idempotency lookup to resolve the right row; the real predicate is checked
   // by the unique index, which the `charge` fake below models.
@@ -88,6 +93,9 @@ vi.mock('../../../lib/db', () => ({
       from: (t: { __t?: string }) => ({
         where: (pred: Pred) => ({
           limit: () => Promise.resolve(storeFor(t).filter((r) => pred(r))),
+          // cinemaInFlight awaits the query itself: a COUNT of matching rows.
+          then: (r: (x: unknown) => unknown) =>
+            Promise.resolve([{ n: storeFor(t).filter((x) => pred(x)).length }]).then(r),
         }),
       }),
     }),
@@ -120,7 +128,7 @@ vi.mock('../../../lib/db', () => ({
 }));
 
 vi.mock('../../../lib/rate-limit', () => ({ rateLimit: () => ({ ok: true, remaining: 9, retryAfterSec: 0 }) }));
-vi.mock('../../../lib/env', () => ({ isStubMode: { r2: () => false, database: () => false } }));
+vi.mock('../../../lib/env', () => ({ isStubMode: { r2: () => false, database: () => false, cue: () => false } }));
 
 class InsufficientCreditsError extends Error {
   constructor(readonly balance: number, readonly needed: number) {
@@ -158,11 +166,25 @@ vi.mock('../../../lib/credits/ledger', () => ({
   },
 }));
 
-vi.mock('../../../lib/ai/piapi', () => ({
+vi.mock('../../../lib/ai/piapi', async (orig) => ({
+  ...(await orig<typeof import('../../../lib/ai/piapi')>()),
   createSeedanceTask: (a: Record<string, unknown>) => {
     state.submits.push(a);
     if (state.submitError) return Promise.reject(state.submitError);
     return Promise.resolve(`task_${state.submits.length}`);
+  },
+  piapiHasCredit: () => Promise.resolve(state.piapiCredit),
+  markOutOfCredit: () => {
+    state.piapiCredit = false;
+  },
+}));
+
+vi.mock('../../../lib/ai/cue', async (orig) => ({
+  ...(await orig<typeof import('../../../lib/ai/cue')>()),
+  priceCinemaRender: () => Promise.resolve({ credits: 5, megapixels: 0.4, steps: 8 }),
+  createCueRender: (a: Record<string, unknown>) => {
+    state.cueRenders.push(a);
+    return Promise.resolve(`render_${state.cueRenders.length}`);
   },
 }));
 
@@ -231,6 +253,8 @@ beforeEach(() => {
   state.fetched = [];
   state.refFetch = null;
   state.uploadFails = false;
+  state.piapiCredit = true;
+  state.cueRenders = [];
   process.env.PIAPI_API_KEY = 'test-key';
   delete process.env.PIAPI_WEBHOOK_SECRET;
   delete process.env.NEXT_PUBLIC_APP_URL;
@@ -616,5 +640,68 @@ describe('GET /api/v1/videos/{id}', () => {
       expect(body.error).toBe('not_found');
       expect(typeof body.message).toBe('string');
     }
+  });
+});
+
+// 3 Nov 2026: Motion's backend account ran out of credit and every Motion
+// request failed for a month as a generic 502. Our own engine was idle.
+describe('POST /api/v1/videos when Motion is out of credit', () => {
+  it('renders a request that fits Cinema on Cinema, at Cinema\'s price', async () => {
+    state.piapiCredit = false;
+    const res = await post({ prompt: 'a ring turning', duration_sec: 4, quality: '480p' });
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.model).toBe('sociafy-cinema-1');
+    expect(body.credits_charged).toBe(5);
+    expect(state.submits).toHaveLength(0);
+    expect(state.cueRenders).toHaveLength(1);
+    expect(state.charges).toHaveLength(1);
+    expect(state.jobs[0].provider).toBe('cue-h3');
+  });
+
+  it('sends opening frames to Cinema as bytes, not as re-hosted URLs', async () => {
+    state.piapiCredit = false;
+    const res = await post({ prompt: 'a ring turning', quality: '720p', gen_mode: 'image-to-video', start_frame: REF_A });
+    expect(res.status).toBe(202);
+    expect(state.cueRenders[0].firstFrame).toBe(PNG.toString('base64'));
+    expect(state.uploads).toHaveLength(0);
+  });
+
+  it.each([
+    ['1080p', { quality: '1080p' }],
+    ['reference stills', { gen_mode: 'reference', reference_images: [REF_A] }],
+  ])('refuses %s with model_unavailable before charging', async (_name, extra) => {
+    state.piapiCredit = false;
+    const res = await post({ prompt: 'a ring turning', ...extra });
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.error).toBe('model_unavailable');
+    expect(body.message).toMatch(/nothing was charged/i);
+    expect(JSON.stringify(body)).not.toMatch(/piapi|seedance|cue/i);
+    expect(state.charges).toHaveLength(0);
+    expect(state.submits).toHaveLength(0);
+    expect(state.cueRenders).toHaveLength(0);
+  });
+
+  it('refunds a submit that runs out of credit mid-flight, and sends the next one to Cinema', async () => {
+    state.submitError = new Error('piapi_500: [10002 Insufficient credits.] {"code":500}');
+    const first = await post({ prompt: 'a ring turning', duration_sec: 4, quality: '480p' });
+    expect(first.status).toBe(503);
+    const body = await first.json();
+    expect(body.error).toBe('model_unavailable');
+    expect(body.message).toMatch(/refunded/i);
+    expect(JSON.stringify(body)).not.toMatch(/piapi|insufficient credits/i);
+    expect(state.refunds).toHaveLength(1);
+
+    const second = await post({ prompt: 'a ring turning', duration_sec: 4, quality: '480p' });
+    expect(second.status).toBe(202);
+    expect((await second.json()).model).toBe('sociafy-cinema-1');
+  });
+
+  it('leaves Motion alone while it has credit', async () => {
+    const res = await post({ prompt: 'a ring turning', duration_sec: 4, quality: '480p' });
+    expect((await res.json()).model).toBe('sociafy-motion-1');
+    expect(state.submits).toHaveLength(1);
+    expect(state.cueRenders).toHaveLength(0);
   });
 });

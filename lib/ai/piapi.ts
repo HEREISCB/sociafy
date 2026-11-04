@@ -63,7 +63,7 @@ function piapiRequest<T>(opts: {
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf-8');
           if (!res.statusCode || res.statusCode >= 400) {
-            reject(new Error(`piapi_${res.statusCode}: ${text.slice(0, 500)}`));
+            reject(new Error(`piapi_${res.statusCode}: ${errorHead(text)}${text.slice(0, 500)}`));
             return;
           }
           try {
@@ -79,6 +79,64 @@ function piapiRequest<T>(opts: {
     if (bodyStr) req.write(bodyStr);
     req.end();
   });
+}
+
+/**
+ * PiAPI puts the reason (`data.error`) at the END of a ~1.7KB body that echoes
+ * the whole request, past the 500 chars we keep. On 3 Nov 2026 that hid
+ * "Insufficient credits" behind a month of generic submit failures. Lift it to
+ * the front where the logs and isOutOfCredit can see it.
+ */
+export function errorHead(text: string): string {
+  try {
+    const e = (JSON.parse(text) as { data?: { error?: { code?: unknown; message?: unknown } } })?.data?.error;
+    if (e && (e.code || e.message)) return `[${e.code ?? ''} ${e.message ?? ''}] `;
+  } catch {
+    // Not JSON (an edge error page): nothing to lift.
+  }
+  return '';
+}
+
+/** PiAPI's code for an account with no credit left. A submit error string, as thrown above. */
+export const isOutOfCredit = (msg: string) => /\[10002\b|insufficient credits/i.test(msg);
+
+// ponytail: per-instance cache, so each warm instance asks PiAPI at most once a
+// minute. Move it to the DB if instances multiply enough for that to matter.
+const CREDIT_TTL_MS = 60_000;
+let creditCheck: { at: number; ok: boolean } | null = null;
+
+/**
+ * False only when PiAPI positively says the account has no credit left. Any
+ * failure to find out answers true, so a flaky account endpoint can never take
+ * Motion down on its own. The submit itself is still the authority.
+ */
+export async function piapiHasCredit(apiKey = process.env.PIAPI_API_KEY): Promise<boolean> {
+  if (!apiKey) return true; // providerPreflight owns the missing-key answer.
+  if (creditCheck && Date.now() - creditCheck.at < CREDIT_TTL_MS) return creditCheck.ok;
+  try {
+    const res = await piapiRequest<{ data?: { credit_pack_info?: { available_credits?: unknown } } }>({
+      method: 'GET',
+      path: '/account/info',
+      apiKey,
+      timeoutMs: 4_000,
+    });
+    const left = res?.data?.credit_pack_info?.available_credits;
+    creditCheck = { at: Date.now(), ok: typeof left !== 'number' || left > 0 };
+  } catch (e) {
+    console.warn('[piapi] credit check failed, assuming credit:', e instanceof Error ? e.message : e);
+    return true;
+  }
+  return creditCheck.ok;
+}
+
+/** A submit came back out-of-credit: stop sending Motion there for a while. */
+export function markOutOfCredit() {
+  creditCheck = { at: Date.now(), ok: false };
+}
+
+/** Tests only. */
+export function resetCreditCheck() {
+  creditCheck = null;
 }
 
 export type SeedanceMode = 'text_to_video' | 'first_last_frames' | 'omni_reference';

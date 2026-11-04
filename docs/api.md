@@ -946,6 +946,7 @@ Status codes: `200`, `401`, `500`, `503`.
     | 500 | `internal` | everywhere | Our bug, and logged as one. Usually nothing was charged; on the rare variant that fails *after* the charge we cannot promise the automatic refund, so check `GET /api/v1/me` and tell us if your balance looks wrong. |
     | 502 | `upstream_error` | both POSTs | Generation failed, or succeeded and could not be delivered. Credits were refunded. Safe to retry. |
     | 502 | `configuration_error` | `POST /images` | **Our misconfiguration**, not your prompt. Credits were refunded. Retrying will not help until we fix it — tell us. |
+    | 503 | `model_unavailable` | `POST /api/v1/videos` | `sociafy-motion-1` is temporarily unavailable and this request does not fit `sociafy-cinema-1` (1080p, or `reference_images`). Nothing charged, or refunded if the submit had begun. While Motion is unavailable, a Motion request that does fit Cinema renders on Cinema at Cinema's price, and the `202` says `"model": "sociafy-cinema-1"`. |
     | 503 | `service_unavailable` | everywhere | Generation or storage is temporarily offline, or our provider account is. Credits, if any were taken, were refunded. |
 
     `configuration_error` exists because it used to be reported as

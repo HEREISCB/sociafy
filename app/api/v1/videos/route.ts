@@ -14,6 +14,7 @@ import { CinemaAttachmentTooLarge, CINEMA_MAX_ATTACHMENT_B64, encodeCinemaFrames
 import {
   apiError,
   fetchReferenceImages,
+  motionRoute,
   providerPreflight,
   publicVideoError,
   readIdempotencyKey,
@@ -133,6 +134,27 @@ export async function POST(req: NextRequest) {
     }
     const body = parsed.data;
 
+    // Motion's backend is a paid account. When it is out of credit, a request
+    // that fits Cinema renders there instead of failing, and the response says
+    // so in `model`. One that does not fit is refused before any charge.
+    if (body.model === 'sociafy-motion-1') {
+      const route = await motionRoute({
+        durationSec: body.duration_sec,
+        quality: body.quality,
+        aspect: body.aspect,
+        genMode: body.gen_mode,
+        fast: body.fast,
+      });
+      if (route === 'cinema') body.model = 'sociafy-cinema-1';
+      if (route === 'unavailable') {
+        return apiError(
+          'model_unavailable',
+          503,
+          `${VIDEO_MODELS['sociafy-motion-1'].name} is temporarily unavailable. Nothing was charged. ${VIDEO_MODELS['sociafy-cinema-1'].name} can render this at 480p or 720p without reference_images.`,
+        );
+      }
+    }
+
     const isCinema = body.model === 'sociafy-cinema-1';
 
     // Pre-flight the backend this MODEL actually needs. Checked after parsing
@@ -247,6 +269,13 @@ export async function POST(req: NextRequest) {
             `${VIDEO_MODELS[body.model].name} is at capacity right now. Nothing was charged, so retry in a minute.`,
             { retry_after_sec: 60 },
             { 'retry-after': '60' },
+          );
+        }
+        if (e.code === 'model_unavailable') {
+          return apiError(
+            'model_unavailable',
+            503,
+            `${VIDEO_MODELS['sociafy-motion-1'].name} became unavailable while this was submitting. ${e.refunded ? 'The credits charged for it were refunded.' : 'The credits charged for it will be refunded automatically.'} Retry with a new Idempotency-Key; at 480p or 720p without reference_images it renders on ${VIDEO_MODELS['sociafy-cinema-1'].name}.`,
           );
         }
         if (e.code === 'request_in_progress') {

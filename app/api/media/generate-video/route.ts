@@ -18,7 +18,7 @@ import { priceForVideo } from '../../../../lib/credits/pricing';
 import { ensureBalance, charge, refund, insufficientCreditsResponse, InsufficientCreditsError } from '../../../../lib/credits/ledger';
 // Same fetcher + re-hoster /api/v1/videos uses. Imported rather than
 // reimplemented: a second copy of an SSRF guard is a second copy to get wrong.
-import { fetchReferenceImages, rehostReferences, submitVideo, SubmitFailure } from '../../v1/shared';
+import { fetchReferenceImages, motionRoute, rehostReferences, submitVideo, SubmitFailure } from '../../v1/shared';
 
 export const runtime = 'nodejs';
 // Submitting a non-text mode now fetches the caller's stills first (up to
@@ -155,6 +155,11 @@ export async function POST(req: NextRequest) {
     const resolved = resolveModel(parsed.data);
     if (!('model' in resolved)) return jsonError('invalid_request', 400, resolved);
     if (resolved.model === 'sociafy-cinema-1') {
+      return submitCinema(user.id, parsed.data);
+    }
+    // Motion's backend out of credit: render on Cinema when the request fits it.
+    // One that does not fit carries on to Motion and fails there as before.
+    if ((await motionRoute(parsed.data)) === 'cinema') {
       return submitCinema(user.id, parsed.data);
     }
     if (!process.env.PIAPI_API_KEY) {
